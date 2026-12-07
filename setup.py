@@ -48,6 +48,9 @@ extras["hf_xet"] = [HF_XET_VERSION]
 
 extras["mcp"] = ["mcp>=1.9.4, <2.0.0"]  # list_tools(cursor=...) only paginates correctly from 1.9.4
 
+# zstd compression for `hf cache export/import` (built into the standard library from Python 3.14)
+extras["zstd"] = ["zstandard; python_version < '3.14'"]
+
 extras["testing"] = extras["oauth"] + [
     "jedi",
     "Jinja2",
@@ -66,6 +69,7 @@ extras["testing"] = extras["oauth"] + [
     "numpy",  # for embeddings
     "duckdb; python_version < '3.15'",  # for datasets SQL end-to-end tests (no 3.15 wheels yet)
     "fastapi",  # To build the documentation
+    *extras["zstd"],  # for `hf cache export/import` tests
 ]
 
 extras["gradio"] = [

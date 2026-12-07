@@ -763,10 +763,90 @@ $ hf cache [OPTIONS] COMMAND [ARGS]...
 
 **Commands**:
 
+* `export`: Export a cached repo to an archive, to import it on another machine (e.g. air-gapped).
+* `import`: Import archives created by 'hf cache export' into the cache.
 * `list`: List cached repositories or revisions. [alias: ls]
 * `prune`: Remove detached revisions and incomplete downloads from the cache.
 * `rm`: Remove cached repositories, revisions or files.
 * `verify`: Verify checksums for a single repo revision from cache or a local directory.
+
+### `hf cache export`
+
+Export a cached repo to an archive, to import it on another machine (e.g. air-gapped).
+
+Files are selected as with `hf download`: after `hf cache import`, the target cache holds what `hf download` with
+the same arguments would have downloaded. One revision only (`--revision`, defaults to main).
+
+**Usage**:
+
+```console
+$ hf cache export [OPTIONS] REPO_ID [FILENAMES]...
+```
+
+**Arguments**:
+
+* `REPO_ID`: The ID of the repo (e.g. `username/repo-name` or `spaces/username/repo-name`).  [required]
+* `[FILENAMES]...`: Files to export (e.g. `config.json`, `data/`), as for `hf download`.
+
+**Options**:
+
+* `--type, --repo-type [model|dataset|space|kernel]`: The type of repository (model, dataset, space, or kernel).  [default: (model)]
+* `--revision TEXT`: Git revision id which can be a branch name, a tag, or a commit hash.
+* `--include TEXT`: Glob patterns to include from files to export, as for `hf download`. eg: *.json
+* `--exclude TEXT`: Glob patterns to exclude from files to export, as for `hf download`.
+* `--download / --no-download`: Download the files (as `hf download` does) before exporting them. Otherwise, only the cache is used.  [default: no-download]
+* `-o, --output TEXT`: Archive path, or an existing directory to write it to. Defaults to '<repo folder>.tar.zst' (e.g. 'models--Org--Model.tar.zst') in the current directory.
+* `--compression [zstd|none]`: Compression algorithm. 'none' creates a plain .tar archive, readable without extra dependency.  [default: zstd]
+* `--cache-dir TEXT`: Cache directory to export from (defaults to Hugging Face cache).
+* `-y, --yes`: Overwrite the archive without confirmation if it already exists.
+* `--token TEXT`: A User Access Token generated from https://huggingface.co/settings/tokens.
+* `--help`: Show this message and exit.
+
+Also accepts the global [formatting options](#formatting-options).
+
+Examples
+  $ hf cache export Qwen/Qwen3-0.6B
+  $ hf cache export Qwen/Qwen3-0.6B --download -o /mnt/usb
+  $ hf cache export Qwen/Qwen3-0.6B --include "*.safetensors" --include "*.json" --download
+  $ hf cache export HuggingFaceM4/FineVision art/ --repo-type dataset --compression none
+  $ hf cache export hf://datasets/HuggingFaceH4/ultrachat_200k@main
+
+Learn more
+  Use `hf <command> --help` for more information about a command.
+  Read the documentation at https://huggingface.co/docs/huggingface_hub/en/guides/cli
+
+
+### `hf cache import`
+
+Import archives created by 'hf cache export' into the cache.
+
+**Usage**:
+
+```console
+$ hf cache import [OPTIONS] ARCHIVES...
+```
+
+**Arguments**:
+
+* `ARCHIVES...`: Archives created by 'hf cache export' (.tar.zst or .tar).  [required]
+
+**Options**:
+
+* `--cache-dir TEXT`: Cache directory to import into (defaults to Hugging Face cache).
+* `-y, --yes`: Import without confirmation archives that have no .sha256 checksum file.
+* `--help`: Show this message and exit.
+
+Also accepts the global [formatting options](#formatting-options).
+
+Examples
+  $ hf cache import models--Qwen--Qwen3-0.6B.tar.zst
+  $ hf cache import /mnt/usb/*.tar.zst
+  $ hf cache import /mnt/usb/models--Qwen--Qwen3-0.6B.tar.zst --cache-dir /data/hf-cache
+
+Learn more
+  Use `hf <command> --help` for more information about a command.
+  Read the documentation at https://huggingface.co/docs/huggingface_hub/en/guides/cli
+
 
 ### `hf cache list`
 

@@ -52,6 +52,7 @@ pip install 'huggingface_hub[mcp,torch]'
 
 Here is the list of optional dependencies in `huggingface_hub`:
 - `fastai`, `torch`: dependencies to run framework-specific features.
+- `zstd`: compression of cache archives with `hf cache export` / `hf cache import` (only needed for Python < 3.14).
 - `dev`: dependencies to contribute to the lib. Includes `testing` (to run tests), `typing` (to run type checker) and `quality` (to run linters).
 
 

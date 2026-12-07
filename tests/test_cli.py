@@ -1,7 +1,10 @@
+import hashlib
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 import warnings
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -19,6 +22,7 @@ from huggingface_hub import HfApi, InferenceCatalogModel, InferenceEndpointHardw
 from huggingface_hub._dataset_viewer import DatasetParquetEntry
 from huggingface_hub._jobs_api import JobInfo, JobOwner, _create_job_spec, _derive_job_volume_name
 from huggingface_hub._space_api import Volume
+from huggingface_hub._tree_cache import TreeCacheEntry, write_tree_cache
 from huggingface_hub.cli import _skills, extensions, system
 from huggingface_hub.cli._cli_utils import RepoType, _get_huggingface_hub_update_command, parse_volumes
 from huggingface_hub.cli._output import OutputFormat, out
@@ -40,8 +44,11 @@ from huggingface_hub.utils import (
     CachedRevisionInfo,
     HFCacheInfo,
     SoftTemporaryDirectory,
+    _shared_blobs,
+    scan_cache_dir,
 )
 from huggingface_hub.utils._verification import FolderVerification
+from huggingface_hub.utils.sha import git_hash, sha_fileobj
 
 from .conftest import RepoFactory
 from .testing_constants import DUMMY_MODEL_ID, ENTERPRISE_ORG, ENTERPRISE_RESOURCE_GROUP_ID, ENTERPRISE_TOKEN, TOKEN
@@ -541,6 +548,221 @@ class TestCacheCommand:
         assert result.exit_code == 1
         assert "missing locally" in result.output
         assert "Verification failed" in result.output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink syscalls are flaky on Windows CI runners")
+class TestCacheExportImport:
+    COMMIT = "a" * 40
+    XET_HASH = "cf" + "ab" * 31
+    WEIGHTS = b"weights" * 1000
+    # Etags as set by the Hub: git blob sha1 for regular files, sha256 for LFS files
+    CONFIG_ETAG = git_hash(b"{}")
+    README_ETAG = git_hash(b"# Model")
+    WEIGHTS_ETAG = hashlib.sha256(WEIGHTS).hexdigest()
+
+    def _make_hot_cache(self, cache_dir: Path) -> None:
+        """One model with regular blobs (config.json, README.md) and a shared store blob (model.safetensors)."""
+        repo = cache_dir / "models--org--model"
+        snapshot = repo / "snapshots" / self.COMMIT
+        snapshot.mkdir(parents=True)
+        (repo / "refs").mkdir()
+        (repo / "refs" / "main").write_text(self.COMMIT)
+        (repo / "blobs").mkdir()
+        (repo / "blobs" / self.CONFIG_ETAG).write_text("{}")
+        (repo / "blobs" / self.WEIGHTS_ETAG).write_bytes(self.WEIGHTS)
+        assert _shared_blobs.publish_blob_to_shared_store(
+            blob_path=str(repo / "blobs" / self.WEIGHTS_ETAG),
+            xet_hash=self.XET_HASH,
+            cache_dir=cache_dir,
+            expected_size=len(self.WEIGHTS),
+        )
+        (snapshot / "config.json").symlink_to(f"../../blobs/{self.CONFIG_ETAG}")
+        (snapshot / "model.safetensors").symlink_to(f"../../blobs/{self.WEIGHTS_ETAG}")
+        (repo / "blobs" / self.README_ETAG).write_text("# Model")
+        (snapshot / "README.md").symlink_to(f"../../blobs/{self.README_ETAG}")
+        (repo / "blobs" / "partial.incomplete").write_text("")  # never exported
+
+    def _export_tar(self, runner: CliRunner, cache_dir: Path, tmp_path: Path) -> Path:
+        archive = tmp_path / "out.tar"
+        result = runner.invoke(
+            app,
+            [
+                "cache",
+                "export",
+                "org/model",
+                "--compression",
+                "none",
+                "-o",
+                str(archive),
+                "--cache-dir",
+                str(cache_dir),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        return archive
+
+    @pytest.mark.parametrize("compression", ["zstd", "none"])
+    def test_export_import_roundtrip(
+        self, runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compression: str
+    ) -> None:
+        hot, cold = tmp_path / "hot", tmp_path / "cold"
+        self._make_hot_cache(hot)
+        monkeypatch.chdir(tmp_path)
+
+        result = runner.invoke(
+            app,
+            [
+                "cache",
+                "export",
+                "org/model",
+                "--exclude",
+                "*.md",
+                "--compression",
+                compression,
+                "--cache-dir",
+                str(hot),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        archive = tmp_path / ("models--org--model.tar.zst" if compression == "zstd" else "models--org--model.tar")
+        assert archive.is_file()
+        with archive.open("rb") as f:
+            assert (tmp_path / f"{archive.name}.sha256").read_text().startswith(sha_fileobj(f).hex())
+
+        result = runner.invoke(app, ["cache", "import", str(archive), "--cache-dir", str(cold)])
+        assert result.exit_code == 0, result.output
+        assert "model/org/model" in result.output
+        assert "verified_files: 2" in result.output  # config.json + model.safetensors (README.md excluded)
+
+        repo = cold / "models--org--model"
+        snapshot = repo / "snapshots" / self.COMMIT
+        assert (repo / "refs" / "main").read_text() == self.COMMIT
+        assert (snapshot / "config.json").read_text() == "{}"
+        assert (snapshot / "model.safetensors").read_bytes() == self.WEIGHTS
+        assert not (snapshot / "README.md").exists()  # excluded, as `hf download --exclude "*.md"` would
+        assert not (repo / "blobs" / "partial.incomplete").exists()
+        # Repo blob links to the shared store and is registered in its manifest, as after a download
+        store_path = _shared_blobs.shared_blob_path(cold, self.XET_HASH)
+        assert _shared_blobs.shared_blob_target(repo / "blobs" / self.WEIGHTS_ETAG, cold) == store_path
+        manifest = _shared_blobs.shared_blob_manifest_path(cold, self.XET_HASH).read_text()
+        assert f"models--org--model/blobs/{self.WEIGHTS_ETAG}" in manifest.splitlines()
+        assert [repo.repo_id for repo in scan_cache_dir(cold).repos] == ["org/model"]
+
+    def test_import_without_symlinks(self, runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without symlink support (e.g. Windows without developer mode), files are copied as `hf download` does."""
+        hot, cold = tmp_path / "hot", tmp_path / "cold"
+        self._make_hot_cache(hot)
+        archive = self._export_tar(runner, hot, tmp_path)
+
+        monkeypatch.setattr(constants, "HF_HUB_DISABLE_SYMLINKS", True)
+        result = runner.invoke(app, ["cache", "import", str(archive), "--cache-dir", str(cold)])
+        assert result.exit_code == 0, result.output
+
+        repo = cold / "models--org--model"
+        snapshot = repo / "snapshots" / self.COMMIT
+        assert not (snapshot / "model.safetensors").is_symlink()
+        assert (snapshot / "model.safetensors").read_bytes() == self.WEIGHTS
+        assert (snapshot / "config.json").read_text() == "{}"
+        assert not any((repo / "blobs").iterdir())  # blobs moved into the snapshot
+        assert sorted(path.name for path in cold.iterdir()) == ["CACHEDIR.TAG", "models--org--model"]  # no store
+
+    def test_import_rebuilds_symlinks_from_cache_without_symlinks(self, runner: CliRunner, tmp_path: Path) -> None:
+        """An archive from a cache without symlinks (e.g. Windows) is stored with blobs and symlinks, as on download."""
+        hot, cold = tmp_path / "hot", tmp_path / "cold"
+        repo = hot / "models--org--model"
+        snapshot = repo / "snapshots" / self.COMMIT
+        snapshot.mkdir(parents=True)
+        (repo / "refs").mkdir()
+        (repo / "refs" / "main").write_text(self.COMMIT)
+        (snapshot / "config.json").write_text("{}")
+        (snapshot / "model.safetensors").write_bytes(self.WEIGHTS)
+        write_tree_cache(
+            str(repo),
+            self.COMMIT,
+            {
+                "config.json": TreeCacheEntry(size=2, blob_id=self.CONFIG_ETAG),
+                "model.safetensors": TreeCacheEntry(
+                    size=len(self.WEIGHTS),
+                    blob_id="b" * 40,
+                    lfs_sha256=self.WEIGHTS_ETAG,
+                    lfs_size=len(self.WEIGHTS),
+                    xet_hash=self.XET_HASH,
+                ),
+            },
+        )
+        archive = self._export_tar(runner, hot, tmp_path)
+
+        result = runner.invoke(app, ["cache", "import", str(archive), "--cache-dir", str(cold)])
+        assert result.exit_code == 0, result.output
+
+        snapshot = cold / "models--org--model" / "snapshots" / self.COMMIT
+        blobs = cold / "models--org--model" / "blobs"
+        assert os.readlink(snapshot / "config.json") == os.path.join("..", "..", "blobs", self.CONFIG_ETAG)
+        assert (snapshot / "config.json").read_text() == "{}"
+        assert os.readlink(snapshot / "model.safetensors") == os.path.join("..", "..", "blobs", self.WEIGHTS_ETAG)
+        assert (snapshot / "model.safetensors").read_bytes() == self.WEIGHTS
+        # Xet file published to the shared store and registered in its manifest, as on download
+        store_path = _shared_blobs.shared_blob_path(cold, self.XET_HASH)
+        assert _shared_blobs.shared_blob_target(blobs / self.WEIGHTS_ETAG, cold) == store_path
+        manifest = _shared_blobs.shared_blob_manifest_path(cold, self.XET_HASH).read_text()
+        assert f"models--org--model/blobs/{self.WEIGHTS_ETAG}" in manifest.splitlines()
+
+    def test_import_detects_corrupted_file(self, runner: CliRunner, tmp_path: Path) -> None:
+        """Files are checked against their etag after import: corruption while writing is not silent."""
+        hot = tmp_path / "hot"
+        self._make_hot_cache(hot)
+        archive = self._export_tar(runner, hot, tmp_path)
+        # Simulate a corruption the archive checksum cannot catch: flip one bit of the weights, drop the checksum file
+        data = archive.read_bytes()
+        offset = data.index(self.WEIGHTS) + 10
+        archive.write_bytes(data[:offset] + bytes([data[offset] ^ 0x08]) + data[offset + 1 :])
+        Path(f"{archive}.sha256").unlink()
+
+        result = runner.invoke(app, ["cache", "import", str(archive), "--cache-dir", str(tmp_path / "cold"), "--yes"])
+        assert isinstance(result.exception, CLIError)
+        assert "1 imported file(s) do not match their checksum" in str(result.exception)
+        assert "model.safetensors" in str(result.exception)
+        assert "hf cache rm model/org/model" in str(result.exception)
+
+    def test_import_checksum_mismatch(self, runner: CliRunner, tmp_path: Path) -> None:
+        hot = tmp_path / "hot"
+        self._make_hot_cache(hot)
+        archive = self._export_tar(runner, hot, tmp_path)
+        Path(f"{archive}.sha256").write_text(f"{'0' * 64}  out.tar\n")
+
+        result = runner.invoke(app, ["cache", "import", str(archive), "--cache-dir", str(tmp_path / "cold")])
+        assert isinstance(result.exception, CLIError)
+        assert "Checksum mismatch" in str(result.exception)
+        assert not (tmp_path / "cold" / "models--org--model").exists()
+
+    @pytest.mark.parametrize(
+        "name, linkname",
+        [
+            ("../evil", None),  # path traversal
+            ("/etc/evil", None),  # absolute path
+            ("evil", None),  # not a repo folder
+            ("models--org--model/link", "../../outside"),  # symlink escaping the cache
+            ("models--org--model/link", "/etc/passwd"),  # absolute symlink
+        ],
+    )
+    def test_import_rejects_unsafe_archive(
+        self, runner: CliRunner, tmp_path: Path, name: str, linkname: str | None
+    ) -> None:
+        archive = tmp_path / "evil.tar"
+        with tarfile.open(archive, "w") as tar:
+            info = tarfile.TarInfo(name)
+            if linkname is None:
+                tar.addfile(info, io.BytesIO(b""))
+            else:
+                info.type, info.linkname = tarfile.SYMTYPE, linkname
+                tar.addfile(info)
+
+        cold = tmp_path / "cache" / "hub"
+        result = runner.invoke(app, ["cache", "import", str(archive), "--cache-dir", str(cold), "--yes"])
+        assert isinstance(result.exception, CLIError)
+        assert "in archive" in str(result.exception)
+        assert [path.name for path in cold.iterdir()] == ["CACHEDIR.TAG"]  # nothing imported
+        assert not (tmp_path / "evil").exists()
 
 
 class TestUploadCommand:
@@ -1259,6 +1481,7 @@ class TestDownloadImpl:
             local_dir=None,
             library_name="huggingface-cli",
             dry_run=False,
+            local_files_only=False,
         )
         mock_snapshot.assert_not_called()
 
@@ -1289,6 +1512,7 @@ class TestDownloadImpl:
             library_name="huggingface-cli",
             max_workers=4,
             dry_run=False,
+            local_files_only=False,
         )
 
     @patch("huggingface_hub.cli.download.snapshot_download")
@@ -1315,6 +1539,7 @@ class TestDownloadImpl:
             library_name="huggingface-cli",
             max_workers=8,
             dry_run=False,
+            local_files_only=False,
         )
 
     @patch("huggingface_hub.cli.download.snapshot_download")
@@ -1353,6 +1578,7 @@ class TestDownloadImpl:
             library_name="huggingface-cli",
             max_workers=8,
             dry_run=False,
+            local_files_only=False,
         )
 
     @patch("huggingface_hub.cli.download.snapshot_download")
@@ -1381,6 +1607,7 @@ class TestDownloadImpl:
             library_name="huggingface-cli",
             max_workers=8,
             dry_run=False,
+            local_files_only=False,
         )
 
     @patch("huggingface_hub.cli.download.snapshot_download")
@@ -1409,6 +1636,7 @@ class TestDownloadImpl:
             library_name="huggingface-cli",
             max_workers=8,
             dry_run=False,
+            local_files_only=False,
         )
 
     @patch("huggingface_hub.cli.download.snapshot_download")
@@ -1437,6 +1665,7 @@ class TestDownloadImpl:
             library_name="huggingface-cli",
             max_workers=8,
             dry_run=False,
+            local_files_only=False,
         )
 
     def test_download_subfolder_with_include_raises_error(self) -> None:
@@ -1477,6 +1706,7 @@ class TestDownloadImpl:
             local_dir=None,
             library_name="huggingface-cli",
             dry_run=False,
+            local_files_only=False,
         )
 
     @patch("huggingface_hub.cli.download.snapshot_download")

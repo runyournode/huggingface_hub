@@ -1651,6 +1651,10 @@ Use `hf cache` to manage your local Hugging Face cache directory. The cache stor
 
 # Verify cached file checksums
 >>> hf cache verify gpt2
+
+# Export a cached repo to an archive, then import it on another machine
+>>> hf cache export openai-community/gpt2
+>>> hf cache import models--openai-community--gpt2.tar.zst
 ```
 
 ### hf cache ls
@@ -1793,6 +1797,39 @@ On success, you will see a summary:
 ```
 
 If mismatches are detected, the command prints a detailed list and exits with a non-zero status.
+
+### hf cache export and hf cache import
+
+Use `hf cache export` and `hf cache import` to copy a repo to a machine without internet access (air-gapped). `hf cache export` takes the same arguments as `hf download` (repo ID or `hf://` URI, filenames, `--repo-type`, `--revision`, `--include`, `--exclude`): after import, the offline cache holds exactly what `hf download` with these arguments would have downloaded. Only the requested revision is exported (`main` by default), not older revisions still in the cache.
+
+On the connected machine, pass `--download` to download the files first (as `hf download` does). Without it, the files are taken from the cache and the command fails if some are missing:
+
+```bash
+>>> hf cache export Qwen/Qwen3-0.6B --include "*.safetensors" --include "*.json" --download
+✓ Exported 6 file(s) of model 'Qwen/Qwen3-0.6B' to /home/user/models--Qwen--Qwen3-0.6B.tar.zst.
+  path: /home/user/models--Qwen--Qwen3-0.6B.tar.zst
+  revision: c1899de289a04d12100db370d81485cdf75e47ca
+  files: 6
+  size: 1.2G
+  sha256: 8ddde55fab6cc890a2a5c2bc7df8ef5d96ac86579a73010b4af80f19ce623ac7
+  checksum_file: /home/user/models--Qwen--Qwen3-0.6B.tar.zst.sha256
+```
+
+The archive is named after the repo cache folder and written to the current directory. Use `-o` to pass a file name or an existing directory (e.g. `-o /mnt/usb`). A `.sha256` checksum file is written next to the archive.
+
+Archives are compressed with zstd. This requires Python 3.14+ or the `zstandard` package (`pip install 'huggingface_hub[zstd]'`), on both machines. Use `--compression none` to create a plain `.tar` archive instead: model weights barely compress, and the archive can then be imported without any extra dependency.
+
+Copy the archive and its `.sha256` file to the offline machine, then import it into the cache. Several archives can be imported at once:
+
+```bash
+>>> hf cache import /mnt/usb/models--Qwen--Qwen3-0.6B.tar.zst
+✓ Imported 1 repo(s) into /home/user/.cache/huggingface/hub.
+  repos: model/Qwen/Qwen3-0.6B
+  verified_files: 6
+  cache_dir: /home/user/.cache/huggingface/hub
+```
+
+Checksums are verified before anything is written (without a `.sha256` file, the command asks for confirmation, or pass `--yes`). If the offline machine does not support symlinks (e.g. Windows without developer mode), files are written to the snapshots as regular files, as `hf download` does. Every imported file is then checked against its checksum. Run the command as the user who will use the cache, so that imported files belong to them. Then set `HF_HUB_OFFLINE=1` to load the models without network access, or run `hf download` with the same arguments to get their local path. Both commands accept `--cache-dir` to target another cache directory.
 
 ### hf repos tag
 

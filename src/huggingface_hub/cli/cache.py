@@ -19,11 +19,14 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, Any
 
 import click
 
-from huggingface_hub.errors import CLIError
+from huggingface_hub import constants
+from huggingface_hub.errors import CLIError, IncompleteSnapshotError, LocalEntryNotFoundError
+from huggingface_hub.file_download import repo_folder_name
 
 from ..utils import (
     ANSI,
@@ -36,13 +39,25 @@ from ..utils import (
     HfUri,
     _format_size,
     _shared_blobs,
+    filter_repo_objects,
     parse_hf_uri,
     scan_cache_dir,
 )
 from ..utils._parsing import parse_duration, parse_size
-from ._cli_utils import RepoIdArg, RepoTypeOpt, RevisionOpt, TokenOpt, get_hf_api, typer_factory
+from ..utils.sha import sha_fileobj
+from ._cache_archive import export_cache_archive, import_cache_archive
+from ._cli_utils import (
+    RepoIdArg,
+    RepoTypeOpt,
+    RepoTypeOptionalOpt,
+    RevisionOpt,
+    TokenOpt,
+    get_hf_api,
+    typer_factory,
+)
 from ._framework import Argument, Option
 from ._output import _ascii_safe, out
+from .download import parse_download_args, run_download
 
 
 cache_cli = typer_factory(help="Manage local cache directory.")
@@ -921,3 +936,212 @@ def verify(
         checked=result.checked_count,
         path=str(verified_location),
     )
+
+
+class CacheCompression(str, Enum):
+    zstd = "zstd"
+    none = "none"
+
+
+_ARCHIVE_SUFFIXES = {CacheCompression.zstd: ".tar.zst", CacheCompression.none: ".tar"}
+
+
+@cache_cli.command(
+    examples=[
+        "hf cache export Qwen/Qwen3-0.6B",
+        "hf cache export Qwen/Qwen3-0.6B --download -o /mnt/usb",
+        'hf cache export Qwen/Qwen3-0.6B --include "*.safetensors" --include "*.json" --download',
+        "hf cache export HuggingFaceM4/FineVision art/ --repo-type dataset --compression none",
+        "hf cache export hf://datasets/HuggingFaceH4/ultrachat_200k@main",
+    ],
+)
+def export(
+    repo_id: RepoIdArg,
+    filenames: Annotated[
+        list[str] | None,
+        Argument(help="Files to export (e.g. `config.json`, `data/`), as for `hf download`."),
+    ] = None,
+    repo_type: RepoTypeOptionalOpt = None,
+    revision: RevisionOpt = None,
+    include: Annotated[
+        list[str] | None,
+        Option(help="Glob patterns to include from files to export, as for `hf download`. eg: *.json"),
+    ] = None,
+    exclude: Annotated[
+        list[str] | None,
+        Option(help="Glob patterns to exclude from files to export, as for `hf download`."),
+    ] = None,
+    download: Annotated[
+        bool,
+        Option(
+            help="Download the files (as `hf download` does) before exporting them. Otherwise, only the cache is used."
+        ),
+    ] = False,
+    output: Annotated[
+        str | None,
+        Option(
+            "-o",
+            "--output",
+            help="Archive path, or an existing directory to write it to. Defaults to '<repo folder>.tar.zst' "
+            "(e.g. 'models--Org--Model.tar.zst') in the current directory.",
+        ),
+    ] = None,
+    compression: Annotated[
+        CacheCompression,
+        Option(help="Compression algorithm. 'none' creates a plain .tar archive, readable without extra dependency."),
+    ] = CacheCompression.zstd,
+    cache_dir: Annotated[
+        str | None,
+        Option(help="Cache directory to export from (defaults to Hugging Face cache)."),
+    ] = None,
+    yes: Annotated[
+        bool,
+        Option("-y", "--yes", help="Overwrite the archive without confirmation if it already exists."),
+    ] = False,
+    token: TokenOpt = None,
+) -> None:
+    """Export a cached repo to an archive, to import it on another machine (e.g. air-gapped).
+
+    Files are selected as with `hf download`: after `hf cache import`, the target cache holds what `hf download` with
+    the same arguments would have downloaded. One revision only (`--revision`, defaults to main).
+    """
+    spec = parse_download_args(repo_id, filenames, repo_type, revision, include, exclude)
+    try:
+        # Same code path as `hf download`: offline lookup in the cache (fails if files are missing), or download.
+        path = run_download(spec, cache_dir=cache_dir, token=token, local_files_only=not download)
+    except LocalEntryNotFoundError as e:
+        if download:
+            raise
+        reason = (
+            str(e)
+            if isinstance(e, IncompleteSnapshotError)
+            else f"{spec.repo_type} '{spec.repo_id}' (revision '{spec.revision or constants.DEFAULT_REVISION}')"
+            " is not in the cache."
+        )
+        raise CLIError(f"{reason}\nAdd --download to download the missing files before exporting.") from e
+    assert isinstance(path, str)  # not a dry run
+
+    cache_path = Path(cache_dir or constants.HF_HUB_CACHE).expanduser().resolve()
+    storage = cache_path / repo_folder_name(repo_id=spec.repo_id, repo_type=spec.repo_type)
+    commit_hash = Path(path).relative_to(storage / "snapshots").parts[0]
+    snapshot = storage / "snapshots" / commit_hash
+    if spec.filename is not None:
+        files = [spec.filename]
+    else:
+        snapshot_files = [p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if not p.is_dir()]
+        files = sorted(
+            filter_repo_objects(
+                items=snapshot_files, allow_patterns=spec.allow_patterns, ignore_patterns=spec.ignore_patterns
+            )
+        )
+    if not files:
+        raise CLIError(f"Nothing to export: no file of {spec.repo_type} '{spec.repo_id}' matches the selection.")
+
+    # The selected snapshot files (blobs and shared store payloads are reached through their symlinks), the ref
+    # resolved to this commit, the commit tree listing and "file does not exist" markers, as written by a download.
+    roots = [snapshot / file for file in files]
+    ref = spec.revision or constants.DEFAULT_REVISION
+    if ref != commit_hash:
+        roots.append(storage / "refs" / ref)
+    for extra in (storage / "trees" / f"{commit_hash}.json", storage / ".no_exist" / commit_hash):
+        if extra.exists():
+            roots.append(extra)
+
+    suffix = _ARCHIVE_SUFFIXES[compression]
+    default_name = storage.name + suffix
+    output_path = Path(output).expanduser() if output is not None else Path(default_name)
+    if output_path.is_dir():
+        output_path /= default_name
+    elif not output_path.name.endswith(suffix):
+        raise CLIError(
+            f"Output '{output_path}' does not match --compression {compression.value}: use a '{suffix}' file name."
+        )
+    output_path = output_path.absolute()
+    if output_path.exists():
+        out.confirm(f"'{output_path}' already exists. Overwrite?", yes=yes)
+
+    out.log(f"Exporting {len(files)} file(s) of {spec.repo_type} '{spec.repo_id}' to '{output_path}'...")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    sha256 = export_cache_archive(cache_path, roots, output_path, compress=compression == CacheCompression.zstd)
+    checksum_path = output_path.with_name(f"{output_path.name}.sha256")
+    checksum_path.write_text(f"{sha256}  {output_path.name}\n")  # `sha256sum -c` format
+
+    out.result(
+        f"Exported {len(files)} file(s) of {spec.repo_type} '{spec.repo_id}' to {output_path}.",
+        path=str(output_path),
+        revision=commit_hash,
+        files=len(files),
+        size=_format_size(output_path.stat().st_size),
+        sha256=sha256,
+        checksum_file=str(checksum_path),
+    )
+    out.hint(
+        f"Copy '{output_path.name}' and '{checksum_path.name}' to the target machine,"
+        f" then run 'hf cache import {output_path.name}'."
+    )
+
+
+@cache_cli.command(
+    "import",
+    examples=[
+        "hf cache import models--Qwen--Qwen3-0.6B.tar.zst",
+        "hf cache import /mnt/usb/*.tar.zst",
+        "hf cache import /mnt/usb/models--Qwen--Qwen3-0.6B.tar.zst --cache-dir /data/hf-cache",
+    ],
+)
+def import_(
+    archives: Annotated[list[str], Argument(help="Archives created by 'hf cache export' (.tar.zst or .tar).")],
+    cache_dir: Annotated[
+        str | None,
+        Option(help="Cache directory to import into (defaults to Hugging Face cache)."),
+    ] = None,
+    yes: Annotated[
+        bool,
+        Option("-y", "--yes", help="Import without confirmation archives that have no .sha256 checksum file."),
+    ] = False,
+) -> None:
+    """Import archives created by 'hf cache export' into the cache."""
+    archive_paths = [Path(archive).expanduser() for archive in archives]
+    if missing := [str(path) for path in archive_paths if not path.is_file()]:
+        raise CLIError(f"Archive(s) not found: {', '.join(missing)}.")
+
+    # Verify every checksum before importing anything
+    unverified: list[str] = []
+    for archive_path in archive_paths:
+        checksum_path = archive_path.with_name(f"{archive_path.name}.sha256")
+        if not checksum_path.is_file():
+            unverified.append(archive_path.name)
+            continue
+        expected = next(iter(checksum_path.read_text().split()), "").lower()
+        out.log(f"Verifying checksum of '{archive_path.name}'...")
+        with archive_path.open("rb") as f:
+            actual = sha_fileobj(f).hex()
+        if actual != expected:
+            raise CLIError(
+                f"Checksum mismatch for '{archive_path}': expected {expected or '(empty)'}, got {actual}."
+                " The archive is corrupted or incomplete."
+            )
+    if unverified:
+        out.warning(f"No .sha256 checksum file for {', '.join(unverified)}: integrity cannot be verified.")
+        out.confirm("Import anyway?", yes=yes)
+
+    cache_path = Path(cache_dir or constants.HF_HUB_CACHE).expanduser().absolute()
+    repo_folders: set[str] = set()
+    files_verified = files_unverified = 0
+    for archive_path in archive_paths:
+        out.log(f"Importing '{archive_path.name}' into '{cache_path}' and verifying the imported files...")
+        result = import_cache_archive(archive_path, cache_path)
+        repo_folders |= result.repo_folders
+        files_verified += result.verified
+        files_unverified += result.unverified
+    if files_unverified:
+        out.warning(f"{files_unverified} imported file(s) could not be verified: no checksum known for them.")
+
+    repos = sorted(repo.cache_id for repo in scan_cache_dir(cache_path).repos if repo.repo_path.name in repo_folders)
+    out.result(
+        f"Imported {len(repos)} repo(s) into {cache_path}.",
+        repos=", ".join(repos),
+        verified_files=files_verified,
+        cache_dir=str(cache_path),
+    )
+    out.hint("Set HF_HUB_OFFLINE=1 to load them without network access. Use 'hf cache ls' to list cached repos.")

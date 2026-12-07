@@ -31,7 +31,7 @@ import shutil
 import stat
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generator
+from typing import IO, Generator
 
 from filelock import FileLock, SoftFileLock
 
@@ -42,7 +42,7 @@ from . import logging
 logger = logging.get_logger(__name__)
 
 _XET_HASH_REGEX = re.compile(r"[0-9a-f]{64}")
-_REPO_DIR_REGEX = re.compile(rf"(?:{'|'.join(sorted(constants.REPO_TYPES_MAPPING))})--.+")
+REPO_FOLDER_REGEX = re.compile(rf"(?:{'|'.join(sorted(constants.REPO_TYPES_MAPPING))})--.+")
 
 SHARED_BLOBS_DIR_NAME = "blobs"
 SHARED_BLOBS_MARKER_NAME = ".huggingface-shared-blobs"
@@ -253,7 +253,7 @@ def _relative_blob_path(blob_path: str | Path, cache_dir: str | Path) -> str | N
         return None
     if (
         len(relative_path.parts) != 3
-        or _REPO_DIR_REGEX.fullmatch(relative_path.parts[0]) is None
+        or REPO_FOLDER_REGEX.fullmatch(relative_path.parts[0]) is None
         or relative_path.parts[1] != "blobs"
         or not relative_path.parts[2]
     ):
@@ -427,6 +427,33 @@ def try_link_from_shared_store(
             tmp_link.unlink(missing_ok=True)
 
     logger.debug(f"Blob '{blob_path}' reused from shared blob store (no download needed).")
+    return True
+
+
+def store_shared_blob(*, xet_hash: str, cache_dir: str | Path, fileobj: IO[bytes], size: int) -> bool:
+    """Write a payload read from `fileobj` to the store, unless a usable entry already exists.
+
+    Used to import a cache archive. The caller vouches for the content (e.g. archive checksum). Returns whether the
+    store holds a usable entry afterwards. Repo blobs are then linked with `try_link_from_shared_store`.
+    """
+    prefix_dir = _ensure_prefix_dir(cache_dir, xet_hash)
+    if prefix_dir is None:
+        return False
+    store_path = shared_blob_path(cache_dir, xet_hash)
+    tmp_path = store_path.with_name(f".{xet_hash}.{secrets.token_hex(4)}.tmp")
+    try:
+        with _shared_blob_lock(store_path):
+            if _is_usable_store_entry(store_path, size):
+                return True
+            with tmp_path.open("xb") as f:
+                shutil.copyfileobj(fileobj, f)
+            _prepare_shared_blob_permissions(tmp_path, prefix_dir, cache_dir)
+            os.replace(tmp_path, store_path)
+    except OSError as e:
+        logger.debug(f"Could not store shared blob '{store_path}': {e}")
+        return False
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return True
 
 

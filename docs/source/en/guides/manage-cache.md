@@ -563,6 +563,24 @@ Verify a specific cached revision:
 > [!TIP]
 > Check the [`hf cache verify` CLI reference](../package_reference/cli#hf-cache-verify) for more details about the usage and a complete list of options.
 
+### Copy your cache to an offline machine
+
+To use a repo on a machine without internet access (air-gapped), export it from the cache of a connected machine with `hf cache export`, copy the archive, and import it with `hf cache import`. `hf cache export` selects files with the same arguments as `hf download`, and `--download` downloads them first:
+
+```bash
+# On the connected machine
+>>> hf cache export Qwen/Qwen3-0.6B --include "*.safetensors" --include "*.json" --download -o /mnt/usb
+
+# On the offline machine
+>>> hf cache import /mnt/usb/models--Qwen--Qwen3-0.6B.tar.zst
+>>> HF_HUB_OFFLINE=1 hf download Qwen/Qwen3-0.6B --include "*.safetensors" --include "*.json"
+```
+
+After import, the offline cache is in the same state as after `hf download` with the same arguments: same ref, snapshot, blobs and [shared blobs](#shared-blobs-across-repos). Shared blobs already in the target cache are reused, and imported repos are registered in the shared blob manifests, so `hf cache rm` and `hf cache prune` work as for downloaded repos. Archives can be moved between platforms: without symlink support, files are copied into the snapshots as on download, and files exported from such a cache are stored back as blobs and symlinks where supported. After import, every file is checked against its checksum (from its blob name or the tree listing) to detect any corruption while writing. Only the requested revision is exported, and the `.sha256` checksum file written next to the archive is verified before import.
+
+> [!TIP]
+> Check the [`hf cache export`](../package_reference/cli#hf-cache-export) and [`hf cache import`](../package_reference/cli#hf-cache-import) CLI references for the complete list of options.
+
 ### Clean your cache
 
 Scanning your cache is interesting but what you really want to do next is usually to

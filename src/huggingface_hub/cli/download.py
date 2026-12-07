@@ -14,6 +14,7 @@
 """Contains command to download files from the Hub with the CLI."""
 
 import warnings
+from dataclasses import dataclass, replace
 from typing import Annotated
 
 from huggingface_hub import constants
@@ -98,7 +99,68 @@ def download(
             "Use `--cache-dir` (or set the HF_HOME environment variable) for shared caching, "
             "or `--local-dir` for a one-off download to a specific directory."
         )
+    spec = parse_download_args(repo_id, filenames, repo_type, revision, include, exclude)
 
+    def _print_result(result: str | DryRunFileInfo | list[DryRunFileInfo]) -> None:
+        if isinstance(result, str):
+            out.result("Downloaded", path=result)
+            return
+
+        # Print dry run info
+        if isinstance(result, DryRunFileInfo):
+            result = [result]
+        will_download = [r for r in result if r.will_download]
+        total_size = (
+            None if any(r.file_size is None for r in will_download) else sum(r.file_size or 0 for r in will_download)
+        )
+        out.text(
+            f"[dry-run] Will download {len(will_download)} files"
+            f" (out of {len(result)})"
+            f" totalling {_format_size(total_size) if total_size is not None else 'an unknown size'}."
+        )
+        items = [
+            {
+                "file": info.filename,
+                "size": _format_size(info.file_size) if info.will_download and info.file_size is not None else "-",
+            }
+            for info in sorted(result, key=lambda x: x.filename)
+        ]
+        out.table(items)
+
+    _print_result(
+        run_download(
+            spec,
+            cache_dir=cache_dir,
+            local_dir=local_dir,
+            force_download=force_download,
+            token=token,
+            dry_run=dry_run,
+            max_workers=max_workers,
+        )
+    )
+
+
+@dataclass(frozen=True)
+class DownloadSpec:
+    """What `hf download` fetches: a single file (`filename`), or a snapshot filtered by patterns."""
+
+    repo_id: str
+    repo_type: str
+    revision: str | None
+    filename: str | None = None
+    allow_patterns: list[str] | None = None
+    ignore_patterns: list[str] | None = None
+
+
+def parse_download_args(
+    repo_id: str,
+    filenames: list[str] | None,
+    repo_type: RepoType | None,
+    revision: str | None,
+    include: list[str] | None,
+    exclude: list[str] | None,
+) -> DownloadSpec:
+    """Resolve the `hf download` arguments (also used by `hf cache export`) into a `DownloadSpec`."""
     # `repo_id` may be a plain repo id or an `hf://` URI (e.g. `hf://datasets/my-org/my-dataset@v1.0/data/`).
     # When a URI is provided, it is authoritative for the repo type, revision and (optionally) file path,
     # so explicit `--repo-type` / `--revision` options are forbidden alongside it.
@@ -129,100 +191,85 @@ def download(
     else:
         repo_type_str = (repo_type or RepoType.model).value
 
-    def run_download() -> str | DryRunFileInfo | list[DryRunFileInfo]:
-        filenames_list = filenames if filenames is not None else []
+    filenames_list = filenames if filenames is not None else []
 
-        # Separate subfolder patterns (ending with '/') from regular filenames
-        # Subfolders like "art/" are converted to include patterns like "art/**"
-        subfolders = [f for f in filenames_list if f.endswith("/")]
-        subfolder_patterns = [f"{f.rstrip('/')}/**" for f in subfolders]
-        regular_filenames = [f for f in filenames_list if not f.endswith("/")]
+    # Separate subfolder patterns (ending with '/') from regular filenames
+    # Subfolders like "art/" are converted to include patterns like "art/**"
+    subfolders = [f for f in filenames_list if f.endswith("/")]
+    subfolder_patterns = [f"{f.rstrip('/')}/**" for f in subfolders]
+    regular_filenames = [f for f in filenames_list if not f.endswith("/")]
 
-        # Error if subfolder patterns are combined with --include/--exclude
-        # Guide user to use --include instead of subfolder argument
-        if len(subfolder_patterns) > 0:
-            if include is not None and len(include) > 0:
-                raise CLIError(
-                    f"Cannot combine subfolder argument ('{subfolders[0]}') with `--include`. "
-                    f'Please use `--include "{subfolders[0]}*"` instead.'
-                )
-            if exclude is not None and len(exclude) > 0:
-                raise CLIError(
-                    f"Cannot combine subfolder argument ('{subfolders[0]}') with `--exclude`. "
-                    f'Please use `--include "{subfolders[0]}*"` with `--exclude` instead.'
-                )
-
-        # Warn user if patterns are ignored (only if regular filenames are provided)
-        if len(regular_filenames) > 0:
-            if include is not None and len(include) > 0:
-                warnings.warn("Ignoring `--include` since filenames have been explicitly set.")
-            if exclude is not None and len(exclude) > 0:
-                warnings.warn("Ignoring `--exclude` since filenames have been explicitly set.")
-
-        # Single file to download (not a subfolder): use `hf_hub_download`
-        if len(regular_filenames) == 1 and len(subfolder_patterns) == 0:
-            return hf_hub_download(
-                repo_id=repo_id,
-                repo_type=repo_type_str,
-                revision=revision,
-                filename=regular_filenames[0],
-                cache_dir=cache_dir,
-                force_download=force_download,
-                token=token,
-                local_dir=local_dir,
-                library_name="huggingface-cli",
-                dry_run=dry_run,
+    # Error if subfolder patterns are combined with --include/--exclude
+    # Guide user to use --include instead of subfolder argument
+    if len(subfolder_patterns) > 0:
+        if include is not None and len(include) > 0:
+            raise CLIError(
+                f"Cannot combine subfolder argument ('{subfolders[0]}') with `--include`. "
+                f'Please use `--include "{subfolders[0]}*"` instead.'
+            )
+        if exclude is not None and len(exclude) > 0:
+            raise CLIError(
+                f"Cannot combine subfolder argument ('{subfolders[0]}') with `--exclude`. "
+                f'Please use `--include "{subfolders[0]}*"` with `--exclude` instead.'
             )
 
-        # Otherwise: use `snapshot_download` to ensure all files comes from same revision
-        if len(regular_filenames) == 0 and len(subfolder_patterns) == 0:
-            # No filenames provided: use include/exclude patterns
-            allow_patterns = include
-            ignore_patterns = exclude
-        else:
-            # Combine regular filenames and subfolder patterns as allow_patterns
-            allow_patterns = regular_filenames + subfolder_patterns
-            ignore_patterns = None
+    # Warn user if patterns are ignored (only if regular filenames are provided)
+    if len(regular_filenames) > 0:
+        if include is not None and len(include) > 0:
+            warnings.warn("Ignoring `--include` since filenames have been explicitly set.")
+        if exclude is not None and len(exclude) > 0:
+            warnings.warn("Ignoring `--exclude` since filenames have been explicitly set.")
 
-        return snapshot_download(
-            repo_id=repo_id,
-            repo_type=repo_type_str,
-            revision=revision,
-            allow_patterns=allow_patterns,
-            ignore_patterns=ignore_patterns,
-            force_download=force_download,
+    spec = DownloadSpec(repo_id=repo_id, repo_type=repo_type_str, revision=revision)
+    # Single file to download (not a subfolder): use `hf_hub_download`
+    if len(regular_filenames) == 1 and len(subfolder_patterns) == 0:
+        return replace(spec, filename=regular_filenames[0])
+    # Otherwise: use `snapshot_download` to ensure all files comes from same revision
+    if len(regular_filenames) == 0 and len(subfolder_patterns) == 0:
+        # No filenames provided: use include/exclude patterns
+        return replace(spec, allow_patterns=include, ignore_patterns=exclude)
+    # Combine regular filenames and subfolder patterns as allow_patterns
+    return replace(spec, allow_patterns=regular_filenames + subfolder_patterns)
+
+
+def run_download(
+    spec: DownloadSpec,
+    *,
+    cache_dir: str | None,
+    local_dir: str | None = None,
+    force_download: bool = False,
+    token: str | None = None,
+    dry_run: bool = False,
+    max_workers: int = 8,
+    local_files_only: bool = False,
+) -> str | DryRunFileInfo | list[DryRunFileInfo]:
+    """Download a `DownloadSpec`, or only locate it in the cache if `local_files_only`. Returns the file/folder path."""
+    if spec.filename is not None:
+        return hf_hub_download(
+            repo_id=spec.repo_id,
+            repo_type=spec.repo_type,
+            revision=spec.revision,
+            filename=spec.filename,
             cache_dir=cache_dir,
+            force_download=force_download,
             token=token,
             local_dir=local_dir,
             library_name="huggingface-cli",
-            max_workers=max_workers,
             dry_run=dry_run,
+            local_files_only=local_files_only,
         )
-
-    def _print_result(result: str | DryRunFileInfo | list[DryRunFileInfo]) -> None:
-        if isinstance(result, str):
-            out.result("Downloaded", path=result)
-            return
-
-        # Print dry run info
-        if isinstance(result, DryRunFileInfo):
-            result = [result]
-        will_download = [r for r in result if r.will_download]
-        total_size = (
-            None if any(r.file_size is None for r in will_download) else sum(r.file_size or 0 for r in will_download)
-        )
-        out.text(
-            f"[dry-run] Will download {len(will_download)} files"
-            f" (out of {len(result)})"
-            f" totalling {_format_size(total_size) if total_size is not None else 'an unknown size'}."
-        )
-        items = [
-            {
-                "file": info.filename,
-                "size": _format_size(info.file_size) if info.will_download and info.file_size is not None else "-",
-            }
-            for info in sorted(result, key=lambda x: x.filename)
-        ]
-        out.table(items)
-
-    _print_result(run_download())
+    return snapshot_download(
+        repo_id=spec.repo_id,
+        repo_type=spec.repo_type,
+        revision=spec.revision,
+        allow_patterns=spec.allow_patterns,
+        ignore_patterns=spec.ignore_patterns,
+        force_download=force_download,
+        cache_dir=cache_dir,
+        token=token,
+        local_dir=local_dir,
+        library_name="huggingface-cli",
+        max_workers=max_workers,
+        dry_run=dry_run,
+        local_files_only=local_files_only,
+    )
